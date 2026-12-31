@@ -1,7 +1,7 @@
 import type { Company, CompanyMatch, SearchFilters } from '../types';
 
 const MAX_FUZZY_QUERY_LENGTH = 100;
-const MAX_TOTAL_EDIT_DISTANCE = 2;
+const IGNORED_NAME_WORDS = new Set(['private', 'pvt', 'limited', 'ltd', 'llp']);
 
 interface RankedMatch extends CompanyMatch {
   rank: number;
@@ -17,6 +17,7 @@ interface Token {
 
 interface TokenMatch {
   indexes: number[];
+  tokenDistances: number[];
   distance: number;
 }
 
@@ -89,7 +90,7 @@ export function searchCompanies(
     return [];
   }
 
-  const queryTokens = tokenize(trimmedQuery).map(({ text }) => normalizeNameToken(text));
+  const queryTokens = getNameTokens(trimmedQuery);
   if (queryTokens.length === 0) {
     return [];
   }
@@ -116,18 +117,14 @@ export function searchCompanies(
         return [];
       }
 
-      const currentNameMatch = matchTokens(queryTokens, tokenize(company.name).map(({ text }) =>
-        normalizeNameToken(text),
-      ));
-      if (currentNameMatch && currentNameMatch.distance > 0) {
+      const currentNameMatch = matchTokens(queryTokens, getNameTokens(company.name));
+      if (currentNameMatch) {
         return [ranked(company, 'similar', false, 5, currentNameMatch.distance, sourceIndex)];
       }
 
       if (company.old_name) {
-        const oldNameMatch = matchTokens(queryTokens, tokenize(company.old_name).map(({ text }) =>
-          normalizeNameToken(text),
-        ));
-        if (oldNameMatch && oldNameMatch.distance > 0) {
+        const oldNameMatch = matchTokens(queryTokens, getNameTokens(company.old_name));
+        if (oldNameMatch) {
           return [ranked(company, 'similar-old-name', true, 6, oldNameMatch.distance, sourceIndex)];
         }
       }
@@ -147,15 +144,21 @@ export function getHighlightedRanges(name: string, query: string): Array<[number
     return [];
   }
 
-  const queryTokens = tokenize(query).map(({ text }) => normalizeNameToken(text));
-  const nameTokens = tokenize(name);
+  const queryTokens = getNameTokens(query);
+  const nameTokens = tokenize(name).filter(({ text }) => !isIgnoredNameWord(text));
   const match = matchTokens(queryTokens, nameTokens.map(({ text }) => normalizeNameToken(text)));
   if (!match) {
     return [];
   }
 
   return match.indexes
-    .map((index) => [nameTokens[index].start, nameTokens[index].end] as [number, number])
+    .map((index, queryIndex) => {
+      const nameToken = nameTokens[index];
+      const matchedLength = match.tokenDistances[queryIndex] > 0
+        ? nameToken.text.length
+        : Math.min(queryTokens[queryIndex].length, nameToken.text.length);
+      return [nameToken.start, nameToken.start + matchedLength] as [number, number];
+    })
     .sort(([startA], [startB]) => startA - startB);
 }
 
@@ -183,21 +186,21 @@ function normalizeCompanyNumber(value: string): string {
 }
 
 function normalizeName(value: string): string {
-  return tokenize(value)
-    .map(({ text }) => normalizeNameToken(text))
-    .filter(Boolean)
-    .join(' ');
+  return getNameTokens(value).join(' ');
 }
 
 function normalizeNameToken(value: string): string {
-  const normalized = value.toLowerCase();
-  if (normalized === 'pvt') {
-    return 'private';
-  }
-  if (normalized === 'ltd') {
-    return 'limited';
-  }
-  return normalized;
+  return value.toLowerCase();
+}
+
+function isIgnoredNameWord(value: string): boolean {
+  return IGNORED_NAME_WORDS.has(normalizeNameToken(value));
+}
+
+function getNameTokens(value: string): string[] {
+  return tokenize(value)
+    .map(({ text }) => normalizeNameToken(text))
+    .filter((token) => !IGNORED_NAME_WORDS.has(token));
 }
 
 function tokenize(value: string): Token[] {
@@ -209,14 +212,12 @@ function tokenize(value: string): Token[] {
 }
 
 function isOrderedTokenPrefix(name: string, queryTokens: string[]): boolean {
-  const nameTokens = tokenize(name).map(({ text }) => normalizeNameToken(text));
+  const nameTokens = getNameTokens(name);
   if (queryTokens.length > nameTokens.length) {
     return false;
   }
 
-  return queryTokens.every((queryToken, index) =>
-    nameTokens[index].startsWith(queryToken),
-  );
+  return queryTokens.every((queryToken, index) => nameTokens[index].startsWith(queryToken));
 }
 
 function matchTokens(queryTokens: string[], nameTokens: string[]): TokenMatch | null {
@@ -224,65 +225,114 @@ function matchTokens(queryTokens: string[], nameTokens: string[]): TokenMatch | 
     return null;
   }
 
-  const indexes: number[] = [];
-  let nextNameIndex = 0;
-  let distance = 0;
+  const candidates = queryTokens.map((queryToken) => {
+    const maxDistance = maxDistanceForWordLength(queryToken.length);
+    return nameTokens.flatMap((nameToken, nameIndex) => {
+      if (nameToken.startsWith(queryToken)) {
+        return [{ index: nameIndex, distance: 0 }];
+      }
 
-  for (const queryToken of queryTokens) {
-    let bestIndex = -1;
-    let bestDistance = Number.POSITIVE_INFINITY;
+      const distance = damerauLevenshteinDistance(queryToken, nameToken);
+      return distance <= maxDistance ? [{ index: nameIndex, distance }] : [];
+    }).sort((left, right) => left.distance - right.distance || left.index - right.index);
+  });
 
-    for (let index = nextNameIndex; index < nameTokens.length; index += 1) {
-      const nameToken = nameTokens[index];
-      let tokenDistance: number;
-      if (nameToken === queryToken || nameToken.startsWith(queryToken)) {
-        tokenDistance = 0;
-      } else if (queryToken.length >= 5) {
-        tokenDistance = levenshteinDistance(queryToken, nameToken);
-        const maxDistance = queryToken.length <= 7 ? 1 : 2;
-        if (tokenDistance > maxDistance) {
-          continue;
-        }
-      } else {
+  if (candidates.some((matches) => matches.length === 0)) {
+    return null;
+  }
+
+  const queryOrder = queryTokens
+    .map((_, index) => index)
+    .sort((left, right) => candidates[left].length - candidates[right].length || left - right);
+  const indexes = new Array<number>(queryTokens.length).fill(-1);
+  const tokenDistances = new Array<number>(queryTokens.length).fill(0);
+  const bestIndexes = new Array<number>(queryTokens.length).fill(-1);
+  const bestTokenDistances = new Array<number>(queryTokens.length).fill(0);
+  let bestDistance = Number.POSITIVE_INFINITY;
+
+  function assignNextWord(orderIndex: number, totalDistance: number, usedIndexes: Set<number>) {
+    if (totalDistance >= bestDistance) {
+      return;
+    }
+    if (orderIndex === queryOrder.length) {
+      bestDistance = totalDistance;
+      bestIndexes.splice(0, bestIndexes.length, ...indexes);
+      bestTokenDistances.splice(0, bestTokenDistances.length, ...tokenDistances);
+      return;
+    }
+
+    const queryIndex = queryOrder[orderIndex];
+    for (const candidate of candidates[queryIndex]) {
+      if (usedIndexes.has(candidate.index)) {
         continue;
       }
 
-      if (tokenDistance < bestDistance) {
-        bestDistance = tokenDistance;
-        bestIndex = index;
-      }
-    }
-
-    if (bestIndex < 0) {
-      return null;
-    }
-    indexes.push(bestIndex);
-    nextNameIndex = bestIndex + 1;
-    distance += bestDistance;
-    if (distance > MAX_TOTAL_EDIT_DISTANCE) {
-      return null;
+      indexes[queryIndex] = candidate.index;
+      tokenDistances[queryIndex] = candidate.distance;
+      usedIndexes.add(candidate.index);
+      assignNextWord(orderIndex + 1, totalDistance + candidate.distance, usedIndexes);
+      usedIndexes.delete(candidate.index);
     }
   }
 
-  return { indexes, distance };
+  assignNextWord(0, 0, new Set());
+  if (!Number.isFinite(bestDistance)) {
+    return null;
+  }
+
+  return { indexes: bestIndexes, tokenDistances: bestTokenDistances, distance: bestDistance };
 }
 
-function levenshteinDistance(left: string, right: string): number {
-  let previous = Array.from({ length: right.length + 1 }, (_, index) => index);
-  let current = new Array<number>(right.length + 1);
+function maxDistanceForWordLength(length: number): number {
+  if (length <= 3) {
+    return 0;
+  }
+  return length <= 7 ? 1 : 2;
+}
 
-  for (let leftIndex = 1; leftIndex <= left.length; leftIndex += 1) {
-    current[0] = leftIndex;
-    for (let rightIndex = 1; rightIndex <= right.length; rightIndex += 1) {
-      const substitutionCost = left[leftIndex - 1] === right[rightIndex - 1] ? 0 : 1;
-      current[rightIndex] = Math.min(
-        current[rightIndex - 1] + 1,
-        previous[rightIndex] + 1,
-        previous[rightIndex - 1] + substitutionCost,
-      );
-    }
-    [previous, current] = [current, previous];
+function damerauLevenshteinDistance(left: string, right: string): number {
+  const leftCharacters = Array.from(left);
+  const rightCharacters = Array.from(right);
+  const sentinel = leftCharacters.length + rightCharacters.length;
+  const matrix = Array.from(
+    { length: leftCharacters.length + 2 },
+    () => new Array<number>(rightCharacters.length + 2).fill(0),
+  );
+
+  matrix[0][0] = sentinel;
+  for (let leftIndex = 0; leftIndex <= leftCharacters.length; leftIndex += 1) {
+    matrix[leftIndex + 1][0] = sentinel;
+    matrix[leftIndex + 1][1] = leftIndex;
+  }
+  for (let rightIndex = 0; rightIndex <= rightCharacters.length; rightIndex += 1) {
+    matrix[0][rightIndex + 1] = sentinel;
+    matrix[1][rightIndex + 1] = rightIndex;
   }
 
-  return previous[right.length];
+  const lastSeen = new Map<string, number>();
+  for (let leftIndex = 1; leftIndex <= leftCharacters.length; leftIndex += 1) {
+    let lastMatchingColumn = 0;
+    for (let rightIndex = 1; rightIndex <= rightCharacters.length; rightIndex += 1) {
+      const previousMatchingRow = lastSeen.get(rightCharacters[rightIndex - 1]) ?? 0;
+      const previousMatchingColumn = lastMatchingColumn;
+      const sameCharacter = leftCharacters[leftIndex - 1] === rightCharacters[rightIndex - 1];
+      const substitutionCost = sameCharacter ? 0 : 1;
+      if (sameCharacter) {
+        lastMatchingColumn = rightIndex;
+      }
+
+      matrix[leftIndex + 1][rightIndex + 1] = Math.min(
+        matrix[leftIndex][rightIndex] + substitutionCost,
+        matrix[leftIndex + 1][rightIndex] + 1,
+        matrix[leftIndex][rightIndex + 1] + 1,
+        matrix[previousMatchingRow][previousMatchingColumn]
+          + (leftIndex - previousMatchingRow - 1)
+          + 1
+          + (rightIndex - previousMatchingColumn - 1),
+      );
+    }
+    lastSeen.set(leftCharacters[leftIndex - 1], leftIndex);
+  }
+
+  return matrix[leftCharacters.length + 1][rightCharacters.length + 1];
 }

@@ -1,12 +1,23 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { parseCompaniesCsv } from './companies';
-import { searchCompanies } from './search';
+import { getHighlightedRanges, searchCompanies } from './search';
 
 const csv = readFileSync(new URL('../../public/companies.csv', import.meta.url), 'utf8');
 const companies = parseCompaniesCsv(csv);
 
 describe('company search using the supplied company list', () => {
+  it('highlights only the matching prefix characters', () => {
+    expect(getHighlightedRanges('Girnar Foods Private Limited', 'gi')).toEqual([[0, 2]]);
+  });
+
+  it('highlights the closest full word for a typo match', () => {
+    expect(getHighlightedRanges('Chandika Textiles Private Limited', 'Chandika Textlies')).toEqual([
+      [0, 8],
+      [9, 17],
+    ]);
+  });
+
   it('finds partial current names', () => {
     const matches = searchCompanies(companies, 'Chandika Textile');
 
@@ -19,6 +30,43 @@ describe('company search using the supplied company list', () => {
     expect(matches.length).toBeGreaterThan(0);
     expect(matches[0].company.name).toContain('Chandika Textiles');
     expect(matches[0].matchType).toBe('similar');
+  });
+
+  it('matches incomplete prefixes in every word while typing', () => {
+    const matches = searchCompanies(companies, 'chand text');
+
+    expect(matches.some(({ company }) => company.name.includes('Chandika Textiles'))).toBe(true);
+    expect(searchCompanies(companies, 'chand zzzz')).toHaveLength(0);
+  });
+
+  it.each([
+    ['chandika textlies', 'Chandika Textiles'],
+    ['chandka textiles', 'Chandika Textiles'],
+    ['girnr chemicals', 'Girnar Chemicals'],
+  ])('finds the expected current name for typo query "%s"', (query, expectedName) => {
+    const matches = searchCompanies(companies, query);
+
+    expect(matches.some(({ company }) => company.name.includes(expectedName))).toBe(true);
+  });
+
+  it('finds an old name when multiple query words contain typos', () => {
+    const matches = searchCompanies(companies, 'everlin foods');
+
+    expect(matches.some(({ company, matchedOnOldName }) =>
+      company.name === 'Quillon Agro India Private Limited' && matchedOnOldName,
+    )).toBe(true);
+  });
+
+  it('uses Damerau-Levenshtein distance for adjacent letter swaps', () => {
+    const matches = searchCompanies(companies, 'everlin foosd');
+
+    expect(matches.some(({ company, matchedOnOldName }) =>
+      company.name === 'Quillon Agro India Private Limited' && matchedOnOldName,
+    )).toBe(true);
+  });
+
+  it('does not return unrelated companies for a distant misspelling', () => {
+    expect(searchCompanies(companies, 'zzzzqqq')).toHaveLength(0);
   });
 
   it('finds former names and marks why the current company appeared', () => {

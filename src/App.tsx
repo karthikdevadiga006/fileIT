@@ -1,4 +1,12 @@
-import { useEffect, useMemo, useState, type FormEvent, type ReactNode } from 'react';
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type FormEvent,
+  type KeyboardEvent,
+  type ReactNode,
+} from 'react';
 import { loadCompanies } from './lib/companies';
 import { getHighlightedRanges, searchCompanies } from './lib/search';
 import { COMPANY_STATUSES, type Company, type CompanyMatch, type CompanyStatus } from './types';
@@ -69,57 +77,17 @@ function App() {
 
   return (
     <div className="page-shell min-h-screen">
-      <main className="mx-auto flex w-full max-w-[850px] flex-col px-4 pb-12 pt-10 sm:px-6">
+      <main className="mx-auto flex w-full max-w-[850px] flex-col px-4 pb-12 pt-5 sm:px-6">
         <header className="page-header">
-          <p className="eyebrow">Company register</p>
-          <h1>
-            Find the right <span>company.</span>
+          <h1 aria-label="fileIT">
+            <span className="wordmark-file">file</span><span className="wordmark-it">IT</span>
           </h1>
-          <p className="subtitle">
-            Search current names, former names, and registration numbers across the company list.
-          </p>
+          <p className="hero-tagline">Find the right company.</p>
+          <p className="subtitle">Search by name, old name or company number.</p>
         </header>
 
+        <div className="search-content">
         <section className="search-card" aria-label="Company search">
-          <div className="filter-strip">
-            <div className="filter-fields">
-              <div className="filter-field">
-                <label htmlFor="state-filter">State</label>
-                <select
-                  id="state-filter"
-                  value={stateFilter}
-                  onChange={(event) => {
-                    setStateFilter(event.target.value);
-                    setVisibleCount(PAGE_SIZE);
-                  }}
-                  disabled={loadState !== 'ready'}
-                >
-                  <option value="">All states</option>
-                  {states.map((state) => <option key={state} value={state}>{state}</option>)}
-                </select>
-              </div>
-              <div className="filter-field">
-                <label htmlFor="status-filter">Status</label>
-                <select
-                  id="status-filter"
-                  value={statusFilter}
-                  onChange={(event) => {
-                    setStatusFilter(event.target.value as CompanyStatus | '');
-                    setVisibleCount(PAGE_SIZE);
-                  }}
-                  disabled={loadState !== 'ready'}
-                >
-                  <option value="">All statuses</option>
-                  {COMPANY_STATUSES.map((status) => <option key={status} value={status}>{status}</option>)}
-                </select>
-              </div>
-            </div>
-            {hasFilters && (
-              <button className="clear-filters" type="button" onClick={clearFilters}>
-                Clear filters
-              </button>
-            )}
-          </div>
           <form className="search-form" role="search" onSubmit={handleSearch}>
             <div className="search-input-wrap">
               <label className="sr-only" htmlFor="company-search">
@@ -149,6 +117,43 @@ function App() {
             </div>
             <button className="search-button" type="submit">Search</button>
           </form>
+          <div className="filter-strip">
+            <div className="filter-fields">
+              <FilterDropdown
+                id="state-filter"
+                label="State"
+                value={stateFilter}
+                options={[
+                  { value: '', label: 'All states' },
+                  ...states.map((state) => ({ value: state, label: state })),
+                ]}
+                onChange={(value) => {
+                  setStateFilter(value);
+                  setVisibleCount(PAGE_SIZE);
+                }}
+                disabled={loadState !== 'ready'}
+              />
+              <FilterDropdown
+                id="status-filter"
+                label="Status"
+                value={statusFilter}
+                options={[
+                  { value: '', label: 'All statuses' },
+                  ...COMPANY_STATUSES.map((status) => ({ value: status, label: status })),
+                ]}
+                onChange={(value) => {
+                  setStatusFilter(value as CompanyStatus | '');
+                  setVisibleCount(PAGE_SIZE);
+                }}
+                disabled={loadState !== 'ready'}
+              />
+            </div>
+            {hasFilters && (
+              <button className="clear-filters" type="button" onClick={clearFilters}>
+                Clear filters
+              </button>
+            )}
+          </div>
         </section>
         <p className="sr-only" id="search-hint">
           Search by current company name, former name, or the beginning or full company number.
@@ -201,7 +206,155 @@ function App() {
           <DownloadIcon />
           Download company list (CSV)
         </a>
+        </div>
       </main>
+    </div>
+  );
+}
+
+interface FilterDropdownProps {
+  id: string;
+  label: string;
+  value: string;
+  options: Array<{ value: string; label: string }>;
+  onChange: (value: string) => void;
+  disabled: boolean;
+}
+
+function FilterDropdown({ id, label, value, options, onChange, disabled }: FilterDropdownProps) {
+  const [isOpen, setIsOpen] = useState(false);
+  const [activeIndex, setActiveIndex] = useState(0);
+  const rootRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const optionRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const selectedOption = options.find((option) => option.value === value) ?? options[0];
+  const selectedIndex = Math.max(0, options.findIndex((option) => option.value === value));
+
+  useEffect(() => {
+    if (!isOpen) {
+      return;
+    }
+
+    const closeOnOutsidePointer = (event: PointerEvent) => {
+      if (event.target instanceof Node && !rootRef.current?.contains(event.target)) {
+        setIsOpen(false);
+      }
+    };
+
+    document.addEventListener('pointerdown', closeOnOutsidePointer);
+    return () => document.removeEventListener('pointerdown', closeOnOutsidePointer);
+  }, [isOpen]);
+
+  useEffect(() => {
+    if (isOpen) {
+      optionRefs.current[activeIndex]?.focus();
+    }
+  }, [isOpen, activeIndex]);
+
+  function openMenu() {
+    if (!disabled) {
+      setActiveIndex(selectedIndex);
+      setIsOpen(true);
+    }
+  }
+
+  function closeMenu(restoreFocus = false) {
+    setIsOpen(false);
+    if (restoreFocus) {
+      triggerRef.current?.focus();
+    }
+  }
+
+  function focusOption(index: number) {
+    const nextIndex = Math.max(0, Math.min(index, options.length - 1));
+    setActiveIndex(nextIndex);
+    optionRefs.current[nextIndex]?.focus();
+  }
+
+  function handleTriggerKeyDown(event: KeyboardEvent<HTMLButtonElement>) {
+    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      event.preventDefault();
+      openMenu();
+    }
+  }
+
+  function handleOptionKeyDown(event: KeyboardEvent<HTMLButtonElement>, index: number) {
+    if (event.key === 'ArrowDown') {
+      event.preventDefault();
+      focusOption(index + 1);
+    } else if (event.key === 'ArrowUp') {
+      event.preventDefault();
+      focusOption(index - 1);
+    } else if (event.key === 'Home') {
+      event.preventDefault();
+      focusOption(0);
+    } else if (event.key === 'End') {
+      event.preventDefault();
+      focusOption(options.length - 1);
+    } else if (event.key === 'Escape') {
+      event.preventDefault();
+      closeMenu(true);
+    }
+  }
+
+  return (
+    <div
+      className="filter-field"
+      ref={rootRef}
+      onBlur={(event) => {
+        if (!(event.relatedTarget instanceof Node) || !event.currentTarget.contains(event.relatedTarget)) {
+          closeMenu();
+        }
+      }}
+    >
+      <span className="filter-label" id={`${id}-label`}>{label}</span>
+      <button
+        aria-label={`${label}: ${selectedOption.label}`}
+        aria-expanded={isOpen}
+        aria-haspopup="listbox"
+        aria-controls={`${id}-listbox`}
+        className="filter-trigger"
+        disabled={disabled}
+        id={id}
+        onClick={() => (isOpen ? closeMenu() : openMenu())}
+        onKeyDown={handleTriggerKeyDown}
+        ref={triggerRef}
+        type="button"
+      >
+        <span className="filter-value">{selectedOption.label}</span>
+        <ChevronDownIcon />
+      </button>
+      {isOpen && (
+        <div
+          aria-labelledby={`${id}-label`}
+          className="filter-menu"
+          id={`${id}-listbox`}
+          role="listbox"
+        >
+          {options.map((option, index) => (
+            <button
+              aria-selected={option.value === value}
+              className={`filter-option${option.value === value ? ' is-selected' : ''}`}
+              data-option-index={index}
+              key={option.value || 'all'}
+              onClick={() => {
+                onChange(option.value);
+                closeMenu(true);
+              }}
+              onKeyDown={(event) => handleOptionKeyDown(event, index)}
+              ref={(element) => {
+                optionRefs.current[index] = element;
+              }}
+              role="option"
+              tabIndex={-1}
+              type="button"
+            >
+              <span>{option.label}</span>
+              {option.value === value && <CheckIcon />}
+            </button>
+          ))}
+        </div>
+      )}
     </div>
   );
 }
@@ -269,7 +422,7 @@ function InitialState() {
     <div className="state-message initial-message">
       <div className="state-icon initial-icon"><SearchIcon /></div>
       <h2>Search the company register</h2>
-      <p>Try a current name, a former name, or a company number — for example, “Chandika Textile”.</p>
+      <p>Try a current name, former name, or company number (e.g., Chandika Textile).</p>
     </div>
   );
 }
@@ -382,6 +535,22 @@ function DownloadIcon() {
   return (
     <svg aria-hidden="true" viewBox="0 0 24 24" fill="none">
       <path d="M12 3v12m0 0 4-4m-4 4-4-4M4 17.5V21h16v-3.5" />
+    </svg>
+  );
+}
+
+function ChevronDownIcon() {
+  return (
+    <svg aria-hidden="true" viewBox="0 0 20 20" fill="none">
+      <path d="m5.5 7.5 4.5 4.5 4.5-4.5" />
+    </svg>
+  );
+}
+
+function CheckIcon() {
+  return (
+    <svg aria-hidden="true" viewBox="0 0 20 20" fill="none">
+      <path d="m4.5 10.5 3.5 3.5 7.5-8" />
     </svg>
   );
 }
