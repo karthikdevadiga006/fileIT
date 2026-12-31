@@ -2,6 +2,8 @@
 
 A client-side company search page for finding Indian company records by current name, former name, or company number. The app loads its data from a CSV file in the browser; it does not require a backend or environment variables.
 
+**Live site:** [fileIT Company Register](https://file-it-psi.vercel.app/)
+
 ## Features
 
 - Search current company names, former names, and company numbers from one input.
